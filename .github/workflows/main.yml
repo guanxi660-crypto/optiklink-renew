@@ -8,6 +8,11 @@ on:
 permissions:
   contents: write
 
+# 防止手动 dispatch 和 cron 撞车，两个 run 同时 push time.txt 会非快进失败
+concurrency:
+  group: optiklink-auto-login
+  cancel-in-progress: false
+
 jobs:
   auto-login:
     runs-on: ubuntu-latest
@@ -37,7 +42,8 @@ jobs:
                    libasound2 libasound2t64; do
             sudo apt-get install -y -qq "$p" >/dev/null 2>&1 && echo "  ✅ $p" || echo "  ⚠️ $p 跳过"
           done
-          python -m seleniumbase install || echo "⚠️ SB 内置浏览器安装失败，运行时再试"
+          # 原来写的是 `python -m seleniumbase install`（缺 driver 名 → 只打印用法，白跑）
+          python -m seleniumbase install uc_driver || echo "⚠️ SB 驱动预装失败，运行时再试"
           python -c "import seleniumbase; print('✅ seleniumbase', seleniumbase.__version__)"
 
       - name: 下载并启动 Xray 代理
@@ -121,15 +127,19 @@ jobs:
         run: |
           xvfb-run -a --server-args="-screen 0 1920x1080x24" python -u optiklink_login.py
 
+      # 注意：默认的 GITHUB_TOKEN 没有写 repo secret 的权限，这一步注定 403。
+      # continue-on-error 让它不拖垮整次运行——client_id 变了看日志手动去 Settings 改，
+      # 或者在自己的 fork 里把 GH_TOKEN 换成有 repo admin 的 PAT。
       - name: 自动更新 DISCORD_CLIENT_ID Secret
         if: steps.login.outputs.new_client_id != ''
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NEW_CID:  ${{ steps.login.outputs.new_client_id }}
         run: |
-          echo "检测到新 client_id，正在自动更新 Secret..."
-          gh secret set DISCORD_CLIENT_ID --body "$NEW_CID" --repo "$GITHUB_REPOSITORY"
-          echo "✅ Secret DISCORD_CLIENT_ID 已自动更新"
+          echo "检测到新 client_id: $NEW_CID，尝试更新 Secret..."
+          gh secret set DISCORD_CLIENT_ID --body "$NEW_CID" --repo "$GITHUB_REPOSITORY" \
+            || echo "⚠️ 无法自动写 Secret（GITHUB_TOKEN 无权限），请到 Settings → Secrets 手动更新 DISCORD_CLIENT_ID"
 
       - name: 提交 time.txt 保持仓库活跃
         if: always()
@@ -144,7 +154,9 @@ jobs:
             echo "无变化，无需提交"
           else
             git commit -m "⏱️ 更新时间文件: $(date +'%Y-%m-%d %H:%M:%S')"
-            git push origin HEAD:main
+            # 推到当前分支（GITHUB_REF_NAME 在 schedule/dispatch 下就是 main）；
+            # 原来写死 HEAD:main，非 main 分支手触发会把那个分支的代码推上 main
+            git push origin "HEAD:${GITHUB_REF_NAME:-main}"
           fi
 
   cleanup-old-runs:
@@ -178,13 +190,18 @@ jobs:
                 per_page:    100,
               }
             );
-            const toDelete = runs.slice(KEEP);
+            // 只删已结束的 run：进行中/排队中的删不掉，会 403/404 把整个 job 拖红
+            const toDelete = runs.slice(KEEP).filter(r => r.status !== "in_progress" && r.status !== "queued");
             console.log(`共 ${runs.length} 条 run，保留 ${KEEP} 条，删除 ${toDelete.length} 条`);
             for (const run of toDelete) {
-              await github.rest.actions.deleteWorkflowRun({
-                owner:  context.repo.owner,
-                repo:   context.repo.repo,
-                run_id: run.id,
-              });
-              console.log(`已删除 run #${run.run_number} (id=${run.id})`);
+              try {
+                await github.rest.actions.deleteWorkflowRun({
+                  owner:  context.repo.owner,
+                  repo:   context.repo.repo,
+                  run_id: run.id,
+                });
+                console.log(`已删除 run #${run.run_number} (id=${run.id})`);
+              } catch (e) {
+                console.log(`跳过 run #${run.run_number} (id=${run.id}): ${e.message}`);
+              }
             }

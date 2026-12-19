@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
-OptikLink 自动登录脚本 v4.3-fixed（仅必要修复版）
-- 修复 Discord 授权参数（使用硬编码后备值）
+OptikLink 自动登录脚本 v4.4
+- 修复空 secret 覆盖默认值（workflow 里 secret 未设置时 env 是空串，
+  os.environ.get(k, default) 拿到的是 ""，不是 default）
+- 修复数学题取值（页面首个 <strong> 不一定是算式）与运算优先级
 - 增加 /error/vpn 检测
 - 增加 Quick Verification 处理（SeleniumBase UC 模式浏览器过 Turnstile）
 - 保持原始 Dashboard 判断逻辑不变
@@ -13,7 +15,7 @@ import re
 import sys
 import time
 from datetime import datetime, timezone
-from urllib.parse import urlparse, parse_qs, urlencode
+from urllib.parse import urlparse, urljoin, parse_qs, urlencode
 
 import requests as _req  # 始终可用，cloudscraper 依赖它
 
@@ -33,18 +35,21 @@ DISCORD_TOKEN       = os.environ.get("DISCORD_TOKEN", "")
 TG_BOT_TOKEN        = os.environ.get("BOT_TOKEN", "")
 TG_CHAT_ID          = os.environ.get("CHAT_ID", "")
 EXPIRE_DATE_RAW     = os.environ.get("EXPIRE_DATE", "")
-DISCORD_CLIENT_ID   = os.environ.get("DISCORD_CLIENT_ID", "1005764586547838976")
-DISCORD_REDIRECT_URI = os.environ.get("DISCORD_REDIRECT_URI", "https://optiklink.net/callback")
-PANEL_URL           = os.environ.get("PANEL_URL", "https://control.optiklink.net")
 PANEL_API_KEY       = os.environ.get("PANEL_API_KEY", "")
 PANEL_SERVER_ID     = os.environ.get("PANEL_SERVER_ID", "")
-SERVER_START_WAIT   = int(os.environ.get("SERVER_START_WAIT", "60"))
+SERVER_START_WAIT   = int(os.environ.get("SERVER_START_WAIT") or "60")
 PROXY_URL           = os.environ.get("PROXY_URL", "")
 
 # 硬编码后备参数（从成功的登录链接中提取）
 FALLBACK_CLIENT_ID = "933437142254887052"
 FALLBACK_REDIRECT_URI = "https://optiklink.com/login"
 FALLBACK_SCOPE = "guilds guilds.join identify email"
+
+# workflow 里 `DISCORD_CLIENT_ID: ${{ secrets.X }}` 在 secret 未设置时注入的是空
+# 字符串，second arg 的默认值根本不会生效 —— 所以这两项必须用 or 兜底。
+DISCORD_CLIENT_ID    = os.environ.get("DISCORD_CLIENT_ID") or FALLBACK_CLIENT_ID
+DISCORD_REDIRECT_URI = os.environ.get("DISCORD_REDIRECT_URI") or FALLBACK_REDIRECT_URI
+PANEL_URL            = os.environ.get("PANEL_URL") or "https://control.optiklink.net"
 
 HEADERS_BROWSER = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -81,13 +86,19 @@ def create_session():
 _tg_session = None
 
 def tg_send(title: str, content: str):
-    """发送 Telegram 消息（Markdown），带自动重试（3次）"""
+    """发送 Telegram 消息（Markdown），带自动重试（3次）。
+    Markdown 解析失败（用户名/错误信息里带 _ * ` 之类）时退回纯文本再发一次。
+    """
     global _tg_session
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        print("[Telegram] 未配置 BOT_TOKEN / CHAT_ID，跳过推送")
+        return
     if _tg_session is None:
         _tg_session = _req.Session()
         _tg_session.headers.update({"Content-Type": "application/json"})
 
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
+    plain = f"{title}\n\n{content}"
     text = f"*{title}*\n\n{content}"
     payload = {"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "Markdown", "disable_web_page_preview": True}
 
@@ -98,7 +109,18 @@ def tg_send(title: str, content: str):
             if result.get("ok"):
                 print(f"[Telegram] 推送成功 | chat_id={mask(TG_CHAT_ID)}")
                 return
-            print(f"[Telegram] 推送失败: {result.get('description', 'unknown')}")
+            desc = result.get("description", "unknown")
+            print(f"[Telegram] 推送失败: {desc}")
+            # Markdown 解析被拒时退回纯文本，报告不能因为格式问题丢掉
+            if "parse" in desc.lower() or "entities" in desc.lower():
+                plain_payload = {k: v for k, v in payload.items() if k != "parse_mode"}
+                plain_payload["text"] = plain
+                fb = _tg_session.post(url, json=plain_payload, timeout=15)
+                if fb.json().get("ok"):
+                    print("[Telegram] 纯文本兜底推送成功")
+                else:
+                    print(f"[Telegram] 纯文本兜底也失败: {fb.json().get('description', 'unknown')}")
+                return
         except Exception as e:
             print(f"[Telegram] 请求异常 (第{attempt+1}次): {e}")
         if attempt < 2:
@@ -109,32 +131,40 @@ def tg_send(title: str, content: str):
 # 登录核心流程
 # ─────────────────────────────────────────────────────────────
 def discover_oauth_params(session):
+    """从真实登录入口探测 OAuth 参数。
+    HAR 证据：/auth 是静态营销页，里面只有 discord.gg 邀请链接，没有 oauth2 授权 URL
+    （原来在这里正则扫页面，永远扫不到）。真正的链路是跟着 /login 的 302 走：
+      GET /login → 302 login?action=login
+                 → 302 https://discordapp.com/api/oauth2/authorize?scope=...&client_id=...&redirect_uri=...
+    参数就在 Discord 那一跳的 Location 里。
+    """
     params = {
         "client_id": DISCORD_CLIENT_ID,
         "redirect_uri": DISCORD_REDIRECT_URI,
         "response_type": "code",
-        "scope": "identify email guilds",
+        "scope": FALLBACK_SCOPE,
     }
     print("[A] 探测 OAuth 参数...")
-    r = session.get("https://optiklink.net/auth", timeout=15, headers=HEADERS_BROWSER, allow_redirects=True)
-    print(f"    状态码: {r.status_code} 最终URL: {mask_url(r.url)}")
     found = False
-    for pat in [r'https?://discord\.com(?:/api)?/oauth2/authorize[^\s\'"<>\\]+']:
-        m = re.search(pat, r.text)
-        if m:
-            raw_url = m.group(0).replace("&amp;", "&")
-            qs = parse_qs(urlparse(raw_url).query)
+    url = "https://optiklink.net/login"
+    for hop in range(5):
+        r = session.get(url, timeout=15, headers=HEADERS_BROWSER, allow_redirects=False)
+        loc = r.headers.get("Location") or ""
+        print(f"    hop{hop}: {r.status_code} {mask_url(url)} → {mask_url(loc[:120])}")
+        if not loc:
+            break
+        if "discord" in loc and "oauth2/authorize" in loc:
+            qs = parse_qs(urlparse(loc).query)
             for k in ("client_id", "redirect_uri", "scope", "state"):
                 if qs.get(k):
                     params[k] = qs[k][0]
             found = True
             break
-    if not found and "discord.com" in r.url:
-        qs = parse_qs(urlparse(r.url).query)
-        for k in ("client_id", "redirect_uri", "scope", "state"):
-            if qs.get(k):
-                params[k] = qs[k][0]
-        found = True
+        url = urljoin(url, loc)
+        if "discord.com" in url or "discordapp.com" in url:
+            break          # 已经到 Discord 自己页面，不跟了
+    if not found:
+        print("    跳转链路里没拿到 Discord 授权 URL，改用已配置/内置参数")
     if params["client_id"] != DISCORD_CLIENT_ID:
         new_cid = params["client_id"]
         print(f"    client_id 变更: {mask(DISCORD_CLIENT_ID)} → {mask(new_cid)}")
@@ -154,7 +184,7 @@ def discord_authorize(session, oauth_params):
     scope = oauth_params.get("scope") or FALLBACK_SCOPE
     
     if oauth_params.get("client_id"):
-        print(f"    [来源: 自动探测]")
+        print(f"    [来源: 已配置 / 自动探测]")
     else:
         print(f"    [来源: 硬编码后备]")
     
@@ -178,9 +208,15 @@ def discord_authorize(session, oauth_params):
         "X-Super-Properties": "eyJvcyI6IldpbmRvd3MiLCJicm93c2VyIjoiQ2hyb21lIn0=",
     }
     
+    # HAR 里浏览器发的是 v9 + integration_type/location_context（v10 这两个字段同样收）
     r = session.post("https://discord.com/api/v10/oauth2/authorize",
                      params=post_params,
-                     json={"authorize": True, "permissions": "0"},
+                     json={
+                         "authorize": True,
+                         "permissions": "0",
+                         "integration_type": 0,
+                         "location_context": {"guild_id": "10000", "channel_id": "10000", "channel_type": 10000},
+                     },
                      headers=headers, timeout=15, allow_redirects=False)
     print(f"    Discord 状态: {r.status_code}")
     
@@ -188,14 +224,22 @@ def discord_authorize(session, oauth_params):
         try:
             data = r.json()
             if "location" in data:
+                # HAR：拿到 location 后浏览器还会 POST /applications/<id>/disclosures
+                # {"disclosures": []}。缺了不影响授权，失败也不管。
+                try:
+                    session.post(f"https://discord.com/api/v10/applications/{client_id}/disclosures",
+                                 json={"disclosures": []}, headers=headers, timeout=10)
+                except Exception:
+                    pass
                 return data["location"]
-        except:
+        except Exception:
             pass
     
     if r.status_code in (301,302,303,307,308) and "Location" in r.headers:
         return r.headers["Location"]
-    
-    raise RuntimeError(f"Discord 授权失败 HTTP {r.status_code}")
+
+    # 把 Discord 的报错原文带出来，不然 400/401 只能猜
+    raise RuntimeError(f"Discord 授权失败 HTTP {r.status_code}: {(r.text or '')[:200]}")
 
 # ─────────────────────────────────────────────────────────────
 # 浏览器登录 + Quick Verification
@@ -207,8 +251,9 @@ def discord_authorize(session, oauth_params):
 # math_answer 和 cf-turnstile-response 都正确才会放行。
 # 算式是多操作数链（实测 "2 + 2 + 1"），只取前两个数会把答案算错
 VERIFY_STRONG_RE = re.compile(r'<strong[^>]*>([^<]*)</strong>', re.I)
-VERIFY_TEXT_RE = re.compile(r'What\s+is\s+([0-9+\-×*/÷\s]+?)\s*\?', re.I)
-MATH_TOKEN_RE = re.compile(r'\d+|[+\-×*/÷]')
+VERIFY_TEXT_RE = re.compile(r'What\s+is\s+([0-9+\-×*/÷%\s]+?)\s*\?', re.I)
+MATH_TOKEN_RE = re.compile(r'\d+|[+\-×*/÷%]')
+MATH_EXPR_RE = re.compile(r'^\d+(?:\s*[+\-×*/÷%]\s*\d+)+$')
 TURNSTILE_TOKEN_JS = (
     'var e=document.querySelector(\'input[name="cf-turnstile-response"]\');'
     'return e ? String(e.value) : "";'
@@ -254,29 +299,91 @@ def solve_math(a, op, b):
     if op in ("*", "×"):
         return a * b
     if op in ("/", "÷"):
+        if b == 0:
+            raise ValueError("除数为 0")
+        if a % b:
+            raise ValueError(f"算式不能整除: {a} ÷ {b}")
         return a // b   # 题面限制 0..100，整除即可
+    if op == "%":
+        if b == 0:
+            raise ValueError("取模除数为 0")
+        return a % b
     raise ValueError(f"未知运算符 {op}")
 
+def _looks_like_expr(text):
+    try:
+        solve_math_expr(text)
+        return True
+    except Exception:
+        return False
+
 def read_math_question(html):
-    """取出算式原文。<strong> 整段优先，纯文本兜底。"""
-    m = VERIFY_STRONG_RE.search(html) or VERIFY_TEXT_RE.search(re.sub(r'<[^>]+>', ' ', html))
-    if not m:
-        raise RuntimeError("验证页未找到数学题")
-    return re.sub(r'\s+', ' ', m.group(1)).strip()
+    """取出算式原文。
+    页面里用 <strong> 的不止算式（标题/提示也会用），原来直接取第一个 <strong>
+    会拿到 "Quick Verification" 这种文本 —— 逐个候选验证，能算出来的才算。
+    """
+    candidates = [re.sub(r'\s+', ' ', m.group(1)).strip() for m in VERIFY_STRONG_RE.finditer(html)]
+    plain = re.sub(r'<[^>]+>', ' ', html)
+    candidates += [re.sub(r'\s+', ' ', m).strip() for m in VERIFY_TEXT_RE.findall(plain)]
+    for c in candidates:
+        if _looks_like_expr(c):
+            return c
+    raise RuntimeError(f"验证页未找到数学题（候选: {candidates[:3]}）")
 
 def solve_math_expr(expr):
-    """按出现顺序左到右求值：'2 + 2 + 1' → 5。单步运算复用 solve_math。"""
-    tokens = MATH_TOKEN_RE.findall(expr)
-    if len(tokens) < 3 or not tokens[0].isdigit():
-        raise ValueError(f"算式不完整: {expr!r}")
-    acc = int(tokens[0])
-    i = 1
-    while i < len(tokens):
-        if tokens[i].isdigit() or i + 1 >= len(tokens) or not tokens[i + 1].isdigit():
-            raise ValueError(f"算式不完整: {expr!r}")
-        acc = solve_math(acc, tokens[i], int(tokens[i + 1]))
-        i += 2
+    """标准优先级：先 × ÷ %，再 + -，同级左到右。
+    纯同优先级链（'2 + 2 + 1'）和原来的左到右结果一样；
+    混排（'2 + 2 * 3'）按数学优先级，和页面自己 eval 的口径一致
+    （原来左到右把 '2 + 2 * 3' 算成 12）。
+    """
+    s = re.sub(r'\s+', ' ', expr).strip()
+    if not MATH_EXPR_RE.match(s):
+        raise ValueError(f"算式不完整或不合法: {expr!r}")
+    tokens = MATH_TOKEN_RE.findall(s)        # 数字和运算符交替，长度必为奇数
+    nums = [int(tokens[0])]
+    ops = []
+    for i in range(1, len(tokens) - 1, 2):
+        ops.append(tokens[i])
+        nums.append(int(tokens[i + 1]))
+    # 第一遍：× ÷ %
+    j = 0
+    while j < len(ops):
+        if ops[j] in ("*", "×", "/", "÷", "%"):
+            nums[j] = solve_math(nums[j], ops[j], nums[j + 1])
+            del nums[j + 1]
+            del ops[j]
+        else:
+            j += 1
+    # 第二遍：+ - 左到右
+    acc = nums[0]
+    for op, n in zip(ops, nums[1:]):
+        acc = solve_math(acc, op, n)
     return acc
+
+def solve_math_expr_ltr(expr):
+    """纯左到右求值（备选口径）。HAR 里只见到同级运算（'3 + 3'），看不出页面那边
+    对混排（'2 + 2 * 3'）是按优先级还是按顺序算的，所以重试时两种都试。"""
+    s = re.sub(r'\s+', ' ', expr).strip()
+    if not MATH_EXPR_RE.match(s):
+        raise ValueError(f"算式不完整或不合法: {expr!r}")
+    tokens = MATH_TOKEN_RE.findall(s)
+    acc = int(tokens[0])
+    for i in range(1, len(tokens) - 1, 2):
+        acc = solve_math(acc, tokens[i], int(tokens[i + 1]))
+    return acc
+
+def math_answer_candidates(expr):
+    """候选答案列表：第一个是标准优先级；结果不同再追加左到右口径。
+    验证页重试时换着用，不用赌页面那边是哪种算法。"""
+    std = solve_math_expr(expr)
+    out = [std]
+    try:
+        ltr = solve_math_expr_ltr(expr)
+        if ltr != std:
+            out.append(ltr)
+    except Exception:
+        pass
+    return out
 
 def browser_login(callback_url):
     """浏览器打开回调链接、解掉 Quick Verification，返回 (首页HTML, 最终URL)"""
@@ -298,14 +405,18 @@ def browser_login(callback_url):
         sb.uc_open_with_reconnect(callback_url, reconnect_time=5.0)
         time.sleep(3)
 
-        for attempt in range(1, 4):
+        for attempt in range(1, 5):
             if not sb.is_element_present('input[name="math_answer"]'):
                 break          # 没有验证页，登录已直接完成
             print(f"[C2] Quick Verification（第 {attempt} 次）...")
 
             expr = read_math_question(sb.get_page_source())
-            answer = solve_math_expr(expr)
-            print(f"    题目 {expr} = {answer}")
+            answers = math_answer_candidates(expr)
+            answer = answers[(attempt - 1) % len(answers)]
+            extra = f"（候选 {answers}，本轮用第 {(attempt - 1) % len(answers) + 1} 个）" if len(answers) > 1 else ""
+            print(f"    题目 {expr} = {answer}{extra}")
+            if not 0 <= answer <= 100:
+                print(f"    ⚠️ 答案 {answer} 超出页面答案框的 0..100 范围（HAR: min=0 max=100）")
 
             set_math_answer(sb, answer)
             sb.execute_script("document.querySelector('.cf-turnstile').scrollIntoView({block:'center'})")
@@ -313,8 +424,17 @@ def browser_login(callback_url):
 
             # 令牌失败就重试：CF 偶发不给放行（今天两次 schedule 都死在这），
             # 一次拿不到直接 raise 会让整次运行白挂。重试 N 轮，全失败才抛。
+            # HAR 里这个 widget 是 auto 模式（turnstile/.../auto/...），很多时候不用点
+            # 就自己出令牌 —— 先等几秒，等不到再让 SB 去点。
             token = ""
             for t in range(1, TURNSTILE_MAX_RETRY + 1):
+                for _ in range(5):
+                    time.sleep(TURNSTILE_POLL_STEP)
+                    token = sb.execute_script(TURNSTILE_TOKEN_JS)
+                    if len(token) > 50:
+                        break
+                if len(token) > 50:
+                    break
                 sb.uc_gui_click_captcha()
                 for _ in range(10):
                     time.sleep(TURNSTILE_POLL_STEP)
@@ -334,6 +454,10 @@ def browser_login(callback_url):
 
             sb.click('button[type="submit"]')
             time.sleep(3)
+
+        # 提交 3 次还停在验证页，别静悄悄落进后面的 Dashboard 判定
+        if sb.is_element_present('input[name="math_answer"]'):
+            raise RuntimeError("Quick Verification 提交 4 次后仍停在验证页")
 
         final_url = sb.get_current_url()
         print(f"    验证后URL: {mask_url(final_url)}")
@@ -360,10 +484,10 @@ def check_dashboard_html(html, final_url):
         m2 = re.search(r'(\d+)\s+servers?', html, re.I)
         if m2:
             info["running_servers"] = m2.group(1)
-        # 提取到期日期
-        m3 = re.search(r'(\d{2}\.\d{2}\.\d{4})', html)
+        # 提取到期日期（原来 \d{2}\.\d{2}\.\d{4} 只认补零写法，'1.5.2027' 会漏）
+        m3 = re.search(r'(?<!\d)(\d{1,2})\.(\d{1,2})\.(\d{4})(?!\d)', html)
         if m3:
-            info["expire_date"] = m3.group(1)
+            info["expire_date"] = f"{int(m3.group(1)):02d}.{int(m3.group(2)):02d}.{m3.group(3)}"
             print(f"    提取到期日期: {info['expire_date']}")
     return info
 
@@ -433,9 +557,10 @@ def build_report(info, server_result):
     status = "✅ 登录成功" if info["logged_in"] else "❌ 登录失败"
     days_left = "N/A"
     try:
-        expire = datetime.strptime(info["expire_date"], "%d.%m.%Y").replace(tzinfo=timezone.utc)
-        days_left = str((expire - now).days)
-    except:
+        # 按日期比不按时刻比：到期日当天 00:00 之后 (expire - now).days 会显示 -1
+        expire_date = datetime.strptime(info["expire_date"], "%d.%m.%Y").date()
+        days_left = str((expire_date - now.date()).days)
+    except (TypeError, ValueError):
         pass
 
     lines = [
@@ -449,6 +574,10 @@ def build_report(info, server_result):
     if not server_result.get("skipped"):
         if "error" in server_result:
             lines.append(f"**服务器保活**: ❌ {server_result['error'][:100]}")
+            if server_result.get("status_before") not in (None, "", "unknown"):
+                lines.append(f"**启动前状态**: {server_result['status_before']}")
+            if server_result.get("action_taken") == "start":
+                lines.append("**操作**: ▶️ 已发送启动指令")
         else:
             lines.append(f"**服务器ID**: {server_result['server_id']}")
             lines.append(f"**启动前状态**: {server_result['status_before']}")
@@ -462,7 +591,7 @@ def build_report(info, server_result):
 # ─────────────────────────────────────────────────────────────
 def main():
     print("="*55)
-    print("OptikLink 自动登录 v6.0 (浏览器过 Turnstile 版)")
+    print("OptikLink 自动登录 v6.1 (浏览器过 Turnstile 版)")
     print("="*55)
 
     print("\n========== 开始执行 ==========")
@@ -476,15 +605,15 @@ def main():
         html, final_url = browser_login(callback_url)
         print(f"[D] Dashboard... 最终URL: {mask_url(final_url)}")
         info = check_dashboard_html(html, final_url)
-        server_result = check_and_start_server(session)
-
         if not info["logged_in"]:
             raise RuntimeError("Dashboard 未识别为登录状态")
+        # 登录确认了再动服务器，避免登录本身失败时还去发电源指令
+        server_result = check_and_start_server(session)
     except Exception as e:
         error_msg = str(e)
         print(f"❌ 执行失败: {error_msg}")
         report = build_report(info, server_result)
-        tg_send("❌ OptikLink 签到失败", report)
+        tg_send("❌ OptikLink 签到失败", f"**错误**: {error_msg[:300]}\n\n{report}")
         print("\n❌ 最终失败，退出。")
         sys.exit(1)
 

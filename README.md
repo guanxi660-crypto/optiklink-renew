@@ -21,13 +21,18 @@
 | `generate_xray_config.py` | 从 VLESS 链接生成 Xray 客户端配置（用于代理出口） |
 | `test_discord.py` | 调试工具：测试 Discord API 授权参数是否有效 |
 | `time.txt` | 每次运行自动更新时间戳，保持仓库活跃 |
-| `.github/workflows/optiklink.yml` | GitHub Actions 工作流定义 |
+| `.github/workflows/main.yml` | GitHub Actions 工作流定义 |
 
 ## 部署
 
 ### 1. Fork 这个仓库
 
 点右上角 Fork。
+
+**Fork 之后必须手动启用 Actions**：GitHub 默认在 fork 里禁用 workflow（`/actions/workflows` 返回空、Actions 页显示 "Workflows aren't being run on this forked repository"）。
+打开 fork 的 Actions 页 → 点 "I understand my workflows, go ahead and enable them" → 点进 `OptikLink 每日自动登录+服务器保活` → Enable workflow。不点这一步 cron 永远不会跑，也不会报错。
+
+> 另外：上游仓库的 Secrets 不会跟着 fork 复制，下面的 Secrets 必须在自己的 fork 里重新配一遍。
 
 ### 2. 配置 Secrets
 
@@ -63,7 +68,9 @@
 ## 已知问题
 
 - **Turnstile 令牌偶发拿不到，脚本会自动重试。** Cloudflare 的风险评分每次不同，偶发可能不放行。令牌没生成时脚本会再次点击 Turnstile 并等待，重复几次后才失败；连重试都用完仍失败才会让该次运行失败，等 cron 下次补。
-- **`提交 time.txt` 步骤写死了 `git push origin HEAD:main`。** 在非 main 分支上手动 dispatch 时，它会尝试把那个分支的代码推到 main。目前靠 fast-forward 拒绝挡住，不炸，但这是个雷。
+- **`自动更新 DISCORD_CLIENT_ID Secret` 这一步大概率 403。** 默认的 `GITHUB_TOKEN` 没有写仓库 secret 的权限，已加 `continue-on-error` 不会拖垮运行；真碰到 client_id 变更时按日志提示去 Settings 手动改 Secret。
+- **不配 `BOT_TOKEN` / `CHAT_ID` 也能跑**，只是不推 Telegram（脚本会打一行「跳过推送」）。
+- **面板规则（抓包确认）**：到期日（页面上的 `SERVICE EXPIRE`）每次登录 Dashboard 会往后延，官方说 7 天内登录一次即可；超过 3 天不登录，系统会直接关掉你的服务器（所以 cron 设的是 3 天一次）。另外页面写着**退出他们的 Discord 服务器所有服务器会被删**，别退群。
 
 ## 免责声明
 
