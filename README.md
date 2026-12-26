@@ -69,7 +69,7 @@
 
 - **Turnstile 令牌偶发拿不到，脚本会自动重试。** Cloudflare 的风险评分每次不同，偶发可能不放行。令牌没生成时脚本会再次点击 Turnstile 并等待，重复几次后才失败；连重试都用完仍失败才会让该次运行失败，等 cron 下次补。
 - **`自动更新 DISCORD_CLIENT_ID Secret` 这一步大概率 403。** 默认的 `GITHUB_TOKEN` 没有写仓库 secret 的权限，已加 `continue-on-error` 不会拖垮运行；真碰到 client_id 变更时按日志提示去 Settings 手动改 Secret。
-- **关于 `DISCORD_TOKEN` 被吊销（其他项目一起 401）。** 原因不是 OptikLink 消耗 token，而是 Discord 反滥用：同一个用户 token 从陌生代理/VPN IP 调用 `/oauth2/authorize`，且带不一致的客户端指纹时，会被判定疑似盗号并吊销 token。脚本里 Discord 授权请求**默认直连（不走 VLESS 代理）**，并发送与 UA 匹配的完整 `X-Super-Properties`；浏览器访问 OptikLink 面板仍走代理（不影响过 VPN 检测）。如果你那边直连也不行、手上有一个其他项目也在用的固定代理，可以在仓库 Variables 里设 `DISCORD_PROXY` 指定 Discord API 的出口。
+- **关于 `DISCORD_TOKEN` 被吊销（其他项目一起 401）。** 原因不是 OptikLink 消耗 token，而是 Discord 反滥用：用户 token 从陌生 IP + 异常客户端指纹调 `/oauth2/authorize` 容易被判定疑似盗号而吊销。脚本已**全部统一走 `VLESS_NODE` 全局代理**（Discord 授权、面板请求、浏览器同一出口），并改成与 UA 匹配的完整 `X-Super-Properties`、去掉伪造的 `guild_id` 参数。注意把 `VLESS_NODE` 固定为一个稳定的节点别频繁换，尽量别和家里正常用的 Discord 客户端频繁跨 IP 抢同一个 token。
 - **不配 `BOT_TOKEN` / `CHAT_ID` 也能跑**，只是不推 Telegram（脚本会打一行「跳过推送」）。
 - **面板规则（抓包确认）**：到期日（页面上的 `SERVICE EXPIRE`）每次登录 Dashboard 会往后延，官方说 7 天内登录一次即可；超过 3 天不登录，系统会直接关掉你的服务器（所以 cron 设的是 3 天一次）。另外页面写着**退出他们的 Discord 服务器所有服务器会被删**，别退群。
 

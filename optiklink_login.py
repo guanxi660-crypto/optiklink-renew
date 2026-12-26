@@ -42,10 +42,8 @@ PANEL_SERVER_ID     = os.environ.get("PANEL_SERVER_ID", "")
 SERVER_START_WAIT   = int(os.environ.get("SERVER_START_WAIT") or "60")
 PROXY_URL           = os.environ.get("PROXY_URL", "")
 
-# Discord API 专用出口：默认直连（不走 VLESS 代理）。
-# Discord 反滥用对「用户 token 从陌生代理/VPN IP 调用」很敏感，一旦判定疑似盗号
-# 会把 token 吊销（所有项目一起 401）。需要固定住宅 IP 时再设 DISCORD_PROXY。
-DISCORD_PROXY         = os.environ.get("DISCORD_PROXY", "")
+# 全局代理：所有流量（Discord 授权、OptikLink HTTP、浏览器）统一走 PROXY_URL（VLESS_NODE 出口）。
+# Discord 反滥用对「同一 token 在多个不同 IP 之间跳」敏感，保持固定同一出口比绕开代理更安全。
 
 # 硬编码后备参数（从成功的登录链接中提取）
 FALLBACK_CLIENT_ID = "933437142254887052"
@@ -200,19 +198,8 @@ def discover_oauth_params(session):
                 f.write(f"new_client_id={new_cid}\n")
     return params
 
-def create_discord_session():
-    """Discord API 专用 session：默认不走 VLESS 代理，减少陌生 IP 触发 token 吊销。"""
-    sess = _req.Session()
-    sess.trust_env = False
-    if DISCORD_PROXY:
-        sess.proxies = {"http": DISCORD_PROXY, "https": DISCORD_PROXY}
-        print(f"[信息] Discord API 走指定代理: {DISCORD_PROXY}")
-    else:
-        print("[信息] Discord API 直连（不走代理，避免风控吊销 token）")
-    return sess
-
 def discord_authorize(session, oauth_params):
-    """Discord授权 - 使用独立直连 session + 合法指纹，降低 token 被风控吊销概率"""
+    """Discord授权 - 与全局一致的 VLESS session + 合法完整指纹"""
     print("[B] Discord 授权...")
 
     client_id = oauth_params.get("client_id") or FALLBACK_CLIENT_ID
@@ -244,9 +231,9 @@ def discord_authorize(session, oauth_params):
         "X-Super-Properties": DISCORD_SUPER_PROPERTIES,
     }
 
-    dsess = create_discord_session()
+    # 全局走 VLESS 代理（与面板/浏览器同一出口 IP）
     # 不填伪造的 location_context guild_id=10000（非本用户服务器会额外触发校验异常）
-    r = dsess.post("https://discord.com/api/v10/oauth2/authorize",
+    r = session.post("https://discord.com/api/v10/oauth2/authorize",
                    params=post_params,
                    json={"authorize": True, "permissions": "0"},
                    headers=headers, timeout=15, allow_redirects=False)
