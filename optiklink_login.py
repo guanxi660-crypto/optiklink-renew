@@ -258,8 +258,7 @@ TURNSTILE_TOKEN_JS = (
     'var e=document.querySelector(\'input[name="cf-turnstile-response"]\');'
     'return e ? String(e.value) : "";'
 )
-TURNSTILE_MAX_RETRY = 5      # 令牌没放行就再点一次 Turnstile 并重等，最多这些轮
-TURNSTILE_POLL_STEP = 4       # 每轮轮询的等待秒数
+TURNSTILE_POLL_STEP = 2      # 轮询令牌的间隔秒数
 MATH_VALUE_JS = (
     'var e=document.querySelector(\'input[name="math_answer"]\');'
     'return e ? String(e.value) : "";'
@@ -385,91 +384,123 @@ def math_answer_candidates(expr):
         pass
     return out
 
-def browser_login(callback_url):
-    """浏览器打开回调链接、解掉 Quick Verification，返回 (首页HTML, 最终URL)"""
+VERIFY_CODE_RETRY = 3        # Discord 授权码过期时重拿 code 的轮数
+TURNSTILE_START_WAIT = 6     # 先等 auto 模式自己出令牌的秒数
+TURNSTILE_CLICK_GAP = 15     # 点过之后多久没出令牌再点一次
+TURNSTILE_DEADLINE = 40      # 单次验证最多等令牌秒数（整段必须远小于授权码寿命）
+
+def wait_turnstile_token(sb):
+    """等 Turnstile 令牌。auto 模式常自己出；短间隔轮询，别用 4s×15 把授权码拖过期。"""
+    start = time.time()
+    deadline = start + TURNSTILE_DEADLINE
+    clicked_at = 0.0
+    token = ""
+    while time.time() < deadline:
+        token = sb.execute_script(TURNSTILE_TOKEN_JS)
+        if len(token) > 50:
+            return token
+        now = time.time()
+        if clicked_at == 0.0 and now - start >= TURNSTILE_START_WAIT:
+            sb.uc_gui_click_captcha()
+            clicked_at = now
+            print("    Turnstile 未自出，已点一次复选框，继续等...")
+        elif clicked_at and now - clicked_at >= TURNSTILE_CLICK_GAP:
+            sb.uc_gui_click_captcha()
+            clicked_at = now
+            print("    Turnstile 仍未放行，再点一次...")
+        time.sleep(TURNSTILE_POLL_STEP)
+    return token
+
+def _pass_quick_verification(sb):
+    """在当前验证页上过 Quick Verification。
+    返回 (html, final_url)；'expired' 表示 Discord 授权码在验证期间过期了（应重拿 code）。"""
+    for attempt in range(1, 5):
+        if not sb.is_element_present('input[name="math_answer"]'):
+            break          # 没有验证页，登录已直接完成
+        print(f"[C2] Quick Verification（第 {attempt} 次）...")
+
+        expr = read_math_question(sb.get_page_source())
+        answers = math_answer_candidates(expr)
+        answer = answers[(attempt - 1) % len(answers)]
+        extra = f"（候选 {answers}，本轮用第 {(attempt - 1) % len(answers) + 1} 个）" if len(answers) > 1 else ""
+        print(f"    题目 {expr} = {answer}{extra}")
+        if not 0 <= answer <= 100:
+            print(f"    ⚠️ 答案 {answer} 超出页面答案框的 0..100 范围（HAR: min=0 max=100）")
+
+        set_math_answer(sb, answer)
+        sb.execute_script("document.querySelector('.cf-turnstile').scrollIntoView({block:'center'})")
+
+        # 令牌失败就重试：CF 偶发不给放行（今天两次 schedule 都死在这），
+        # 一次拿不到直接 raise 会让整次运行白挂。
+        token = wait_turnstile_token(sb)
+        if len(token) <= 50:
+            raise RuntimeError("Turnstile 令牌未获取")
+        print(f"    Turnstile 令牌长度 {len(token)}，提交中...")
+        # 错误页把「答案错」和「令牌被拒」混在同一页面，提交前再读一次答案好区分
+        before = sb.execute_script(MATH_VALUE_JS)
+        if before != str(answer):
+            print(f"    ⚠️ 提交前答案已不是 {answer}: {before!r}")
+
+        sb.click('button[type="submit"]')
+        time.sleep(3)
+
+        cur = sb.get_current_url()
+        if '/error/auth_expired' in cur:
+            # 服务端此时才拿 code 去 Discord 换 token；整段耗时超过码寿命就是这里
+            return 'expired'
+
+    # 提交 4 次还停在验证页，别静悄悄落进后面的 Dashboard 判定
+    if sb.is_element_present('input[name="math_answer"]'):
+        raise RuntimeError("Quick Verification 提交 4 次后仍停在验证页")
+
+    final_url = sb.get_current_url()
+    print(f"    验证后URL: {mask_url(final_url)}")
+    if '/error/vpn' in final_url:
+        raise RuntimeError("访问被拦截 (VPN error page)")
+    if '/error/' in final_url:
+        raise RuntimeError(f"登录失败: {final_url}")
+
+    sb.open("https://optiklink.net/")
+    sb.wait_for_ready_state_complete()
+    time.sleep(2)
+    return sb.get_page_source(), sb.get_current_url()
+
+def browser_login(session, oauth_params):
+    """浏览器登录：预热浏览器 → 拿 Discord 授权码 → 打开回调页过 Quick Verification。
+
+    关键时序：Discord 授权码寿命很短（实测 2 分 15 秒的验证耗时被判 /error/auth_expired，
+    服务端是在验证提交后才拿 code 去换 token 的）。
+    所以 Chrome 启动 + UC 重连（~25s）必须在拿 code 之前预热掉，验证本身也要快；
+    真过期了（令牌慢）就重拿一个 code 再来，而不是让整次运行失败。
+    """
     try:
         from seleniumbase import SB
     except ImportError:
         raise RuntimeError("缺少 seleniumbase：pip install seleniumbase（并需本机装有 Chrome）")
-    print(f"[C] 浏览器登录: {mask_url(callback_url)}")
 
-    # raise_test_failure=True：test 模式下 SB 默认吞掉块内异常（只打印 traceback），
-    # 真错误会被换成 "cannot unpack non-iterable NoneType object"，TG 报告全是错的。
     kwargs = {"uc": True, "test": True, "locale": "en", "raise_test_failure": True}
     proxy = sb_proxy()
     if proxy:
         print(f"    代理: {proxy}")
         kwargs["proxy"] = proxy
 
+    # raise_test_failure=True：test 模式下 SB 默认吞掉块内异常（只打印 traceback），
+    # 真错误会被换成 "cannot unpack non-iterable NoneType object"，TG 报告全是错的。
     with SB(**kwargs) as sb:
-        sb.uc_open_with_reconnect(callback_url, reconnect_time=5.0)
-        time.sleep(3)
+        print("[C] 预热浏览器（先把启动/代理/CF clearance 花掉）...")
+        sb.uc_open_with_reconnect("https://optiklink.net/", reconnect_time=5.0)
+        time.sleep(1)
 
-        for attempt in range(1, 5):
-            if not sb.is_element_present('input[name="math_answer"]'):
-                break          # 没有验证页，登录已直接完成
-            print(f"[C2] Quick Verification（第 {attempt} 次）...")
-
-            expr = read_math_question(sb.get_page_source())
-            answers = math_answer_candidates(expr)
-            answer = answers[(attempt - 1) % len(answers)]
-            extra = f"（候选 {answers}，本轮用第 {(attempt - 1) % len(answers) + 1} 个）" if len(answers) > 1 else ""
-            print(f"    题目 {expr} = {answer}{extra}")
-            if not 0 <= answer <= 100:
-                print(f"    ⚠️ 答案 {answer} 超出页面答案框的 0..100 范围（HAR: min=0 max=100）")
-
-            set_math_answer(sb, answer)
-            sb.execute_script("document.querySelector('.cf-turnstile').scrollIntoView({block:'center'})")
-            time.sleep(1)
-
-            # 令牌失败就重试：CF 偶发不给放行（今天两次 schedule 都死在这），
-            # 一次拿不到直接 raise 会让整次运行白挂。重试 N 轮，全失败才抛。
-            # HAR 里这个 widget 是 auto 模式（turnstile/.../auto/...），很多时候不用点
-            # 就自己出令牌 —— 先等几秒，等不到再让 SB 去点。
-            token = ""
-            for t in range(1, TURNSTILE_MAX_RETRY + 1):
-                for _ in range(5):
-                    time.sleep(TURNSTILE_POLL_STEP)
-                    token = sb.execute_script(TURNSTILE_TOKEN_JS)
-                    if len(token) > 50:
-                        break
-                if len(token) > 50:
-                    break
-                sb.uc_gui_click_captcha()
-                for _ in range(10):
-                    time.sleep(TURNSTILE_POLL_STEP)
-                    token = sb.execute_script(TURNSTILE_TOKEN_JS)
-                    if len(token) > 50:
-                        break
-                if len(token) > 50:
-                    break
-                print(f"    ⚠️ Turnstile 未放行（第 {t}/{TURNSTILE_MAX_RETRY} 次），再点一次...")
-            if len(token) <= 50:
-                raise RuntimeError("Turnstile 令牌未获取")
-            print(f"    Turnstile 令牌长度 {len(token)}，提交中...")
-            # 错误页把「答案错」和「令牌被拒」混在同一页面，提交前再读一次答案好区分
-            before = sb.execute_script(MATH_VALUE_JS)
-            if before != str(answer):
-                print(f"    ⚠️ 提交前答案已不是 {answer}: {before!r}")
-
-            sb.click('button[type="submit"]')
-            time.sleep(3)
-
-        # 提交 3 次还停在验证页，别静悄悄落进后面的 Dashboard 判定
-        if sb.is_element_present('input[name="math_answer"]'):
-            raise RuntimeError("Quick Verification 提交 4 次后仍停在验证页")
-
-        final_url = sb.get_current_url()
-        print(f"    验证后URL: {mask_url(final_url)}")
-        if '/error/vpn' in final_url:
-            raise RuntimeError("访问被拦截 (VPN error page)")
-        if '/error/' in final_url:
-            raise RuntimeError(f"登录失败: {final_url}")
-
-        sb.open("https://optiklink.net/")
-        sb.wait_for_ready_state_complete()
-        time.sleep(2)
-        return sb.get_page_source(), sb.get_current_url()
+        for attempt in range(1, VERIFY_CODE_RETRY + 1):
+            callback_url = discord_authorize(session, oauth_params)
+            print(f"[C] 浏览器登录（第 {attempt}/{VERIFY_CODE_RETRY} 次）: {mask_url(callback_url)}")
+            sb.uc_open_with_reconnect(callback_url, reconnect_time=5.0)
+            time.sleep(2)
+            res = _pass_quick_verification(sb)
+            if res != 'expired':
+                return res
+            print("    ⚠️ Discord 授权码过期（/error/auth_expired），重拿 code 再试...")
+        raise RuntimeError("Discord 授权码连续过期：验证没在有效期内完成")
 
 def check_dashboard_html(html, final_url):
     """Dashboard检测 - 判断逻辑保持原始不变"""
@@ -601,8 +632,9 @@ def main():
 
     try:
         oauth_params = discover_oauth_params(session)
-        callback_url = discord_authorize(session, oauth_params)
-        html, final_url = browser_login(callback_url)
+        # browser_login 内部自己调 discord_authorize 拿 code（预热浏览器后才拿，
+        # 授权码不会因为 Chrome 启动 + Turnstile 重试而耗尽）
+        html, final_url = browser_login(session, oauth_params)
         print(f"[D] Dashboard... 最终URL: {mask_url(final_url)}")
         info = check_dashboard_html(html, final_url)
         if not info["logged_in"]:
