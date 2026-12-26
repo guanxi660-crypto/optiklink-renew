@@ -77,8 +77,8 @@ jobs:
             exit 1
           fi
           
-          NODE_ADDR=$(jq -r '.outbounds[0].settings.vnext[0].address' config.json)
-          NODE_PORT=$(jq -r '.outbounds[0].settings.vnext[0].port' config.json)
+          NODE_ADDR=$(jq -r '.outbounds[0].settings.address' config.json)
+          NODE_PORT=$(jq -r '.outbounds[0].settings.port' config.json)
           echo "✅ 配置生成成功: ${NODE_ADDR}:${NODE_PORT}"
 
           # 启动 Xray

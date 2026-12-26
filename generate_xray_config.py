@@ -114,19 +114,13 @@ def generate_xray_config(vless_url):
         "outbounds": [
             {
                 "protocol": "vless",
+                # Xray 26.12.22 起 vnext/servers 嵌套格式已移除，outbound 的
+                # 地址/端口/用户字段必须平铺进 settings（25.10.15+ 均支持）。
                 "settings": {
-                    "vnext": [
-                        {
-                            "address": node["address"],
-                            "port": node["port"],
-                            "users": [
-                                {
-                                    "id": node["uuid"],
-                                    "encryption": node["encryption"]
-                                }
-                            ]
-                        }
-                    ]
+                    "address": node["address"],
+                    "port": node["port"],
+                    "id": node["uuid"],
+                    "encryption": node["encryption"]
                 },
                 "streamSettings": {
                     "network": node["network"],
@@ -140,7 +134,7 @@ def generate_xray_config(vless_url):
 
     # 添加 flow
     if node["flow"]:
-        config["outbounds"][0]["settings"]["vnext"][0]["users"][0]["flow"] = node["flow"]
+        config["outbounds"][0]["settings"]["flow"] = node["flow"]
 
     # WebSocket 配置
     if node["network"] == "ws":
