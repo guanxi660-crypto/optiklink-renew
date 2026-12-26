@@ -10,6 +10,8 @@ OptikLink 自动登录脚本 v4.4
 - 到期时间自动从页面提取
 """
 
+import base64
+import json
 import os
 import re
 import sys
@@ -40,6 +42,11 @@ PANEL_SERVER_ID     = os.environ.get("PANEL_SERVER_ID", "")
 SERVER_START_WAIT   = int(os.environ.get("SERVER_START_WAIT") or "60")
 PROXY_URL           = os.environ.get("PROXY_URL", "")
 
+# Discord API 专用出口：默认直连（不走 VLESS 代理）。
+# Discord 反滥用对「用户 token 从陌生代理/VPN IP 调用」很敏感，一旦判定疑似盗号
+# 会把 token 吊销（所有项目一起 401）。需要固定住宅 IP 时再设 DISCORD_PROXY。
+DISCORD_PROXY         = os.environ.get("DISCORD_PROXY", "")
+
 # 硬编码后备参数（从成功的登录链接中提取）
 FALLBACK_CLIENT_ID = "933437142254887052"
 FALLBACK_REDIRECT_URI = "https://optiklink.com/login"
@@ -52,9 +59,28 @@ DISCORD_REDIRECT_URI = os.environ.get("DISCORD_REDIRECT_URI") or FALLBACK_REDIRE
 PANEL_URL            = os.environ.get("PANEL_URL") or "https://control.optiklink.net"
 
 HEADERS_BROWSER = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept-Language": "en-US,en;q=0.9",
 }
+
+# 真实格式的 X-Super-Properties（base64 JSON）。原来写死 "eyJvcy...lIn0=" 是残缺
+# base64，配 Chrome UA 一起发给 /oauth2/authorize 属于明显的自机器人指纹，容易被风控。
+DISCORD_SUPER_PROPERTIES = base64.b64encode(json.dumps({
+    "os": "Windows",
+    "browser": "Chrome",
+    "device": "",
+    "system_locale": "en-US",
+    "browser_user_agent": HEADERS_BROWSER["User-Agent"],
+    "browser_version": "131.0.0.0",
+    "os_version": "10",
+    "referrer": "",
+    "referring_domain": "",
+    "referrer_current": "https://discord.com/",
+    "referring_domain_current": "discord.com",
+    "release_channel": "stable",
+    "client_build_number": 335000,
+    "client_event_source": None,
+}, separators=(",", ":")).encode()).decode()
 
 # ─────────────────────────────────────────────────────────────
 # 工具函数
@@ -174,23 +200,32 @@ def discover_oauth_params(session):
                 f.write(f"new_client_id={new_cid}\n")
     return params
 
+def create_discord_session():
+    """Discord API 专用 session：默认不走 VLESS 代理，减少陌生 IP 触发 token 吊销。"""
+    sess = _req.Session()
+    sess.trust_env = False
+    if DISCORD_PROXY:
+        sess.proxies = {"http": DISCORD_PROXY, "https": DISCORD_PROXY}
+        print(f"[信息] Discord API 走指定代理: {DISCORD_PROXY}")
+    else:
+        print("[信息] Discord API 直连（不走代理，避免风控吊销 token）")
+    return sess
+
 def discord_authorize(session, oauth_params):
-    """Discord授权 - 使用探测参数或硬编码后备值"""
+    """Discord授权 - 使用独立直连 session + 合法指纹，降低 token 被风控吊销概率"""
     print("[B] Discord 授权...")
-    
-    # 优先使用探测到的参数，如果无效则使用硬编码后备值
+
     client_id = oauth_params.get("client_id") or FALLBACK_CLIENT_ID
     redirect_uri = oauth_params.get("redirect_uri") or FALLBACK_REDIRECT_URI
     scope = oauth_params.get("scope") or FALLBACK_SCOPE
-    
+
     if oauth_params.get("client_id"):
         print(f"    [来源: 已配置 / 自动探测]")
     else:
         print(f"    [来源: 硬编码后备]")
-    
     print(f"    client_id: {mask(client_id)}")
     print(f"    redirect_uri: {redirect_uri}")
-    
+
     post_params = {
         "client_id": client_id,
         "redirect_uri": redirect_uri,
@@ -199,42 +234,32 @@ def discord_authorize(session, oauth_params):
     }
     if "state" in oauth_params:
         post_params["state"] = oauth_params["state"]
-    
+
     headers = {
         "Authorization": DISCORD_TOKEN,
         "Content-Type": "application/json",
         "User-Agent": HEADERS_BROWSER["User-Agent"],
         "Referer": "https://discord.com/oauth2/authorize?" + urlencode(post_params),
-        "X-Super-Properties": "eyJvcyI6IldpbmRvd3MiLCJicm93c2VyIjoiQ2hyb21lIn0=",
+        "Origin": "https://discord.com",
+        "X-Super-Properties": DISCORD_SUPER_PROPERTIES,
     }
-    
-    # HAR 里浏览器发的是 v9 + integration_type/location_context（v10 这两个字段同样收）
-    r = session.post("https://discord.com/api/v10/oauth2/authorize",
-                     params=post_params,
-                     json={
-                         "authorize": True,
-                         "permissions": "0",
-                         "integration_type": 0,
-                         "location_context": {"guild_id": "10000", "channel_id": "10000", "channel_type": 10000},
-                     },
-                     headers=headers, timeout=15, allow_redirects=False)
+
+    dsess = create_discord_session()
+    # 不填伪造的 location_context guild_id=10000（非本用户服务器会额外触发校验异常）
+    r = dsess.post("https://discord.com/api/v10/oauth2/authorize",
+                   params=post_params,
+                   json={"authorize": True, "permissions": "0"},
+                   headers=headers, timeout=15, allow_redirects=False)
     print(f"    Discord 状态: {r.status_code}")
-    
+
     if r.status_code == 200:
         try:
             data = r.json()
             if "location" in data:
-                # HAR：拿到 location 后浏览器还会 POST /applications/<id>/disclosures
-                # {"disclosures": []}。缺了不影响授权，失败也不管。
-                try:
-                    session.post(f"https://discord.com/api/v10/applications/{client_id}/disclosures",
-                                 json={"disclosures": []}, headers=headers, timeout=10)
-                except Exception:
-                    pass
                 return data["location"]
         except Exception:
             pass
-    
+
     if r.status_code in (301,302,303,307,308) and "Location" in r.headers:
         return r.headers["Location"]
 
