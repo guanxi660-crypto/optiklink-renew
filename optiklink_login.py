@@ -397,9 +397,9 @@ def math_answer_candidates(expr):
     return out
 
 VERIFY_CODE_RETRY = 3        # Discord 授权码过期时重拿 code 的轮数
-TURNSTILE_START_WAIT = 6     # 先等 auto 模式自己出令牌的秒数
-TURNSTILE_CLICK_GAP = 15     # 点过之后多久没出令牌再点一次
-TURNSTILE_DEADLINE = 40      # 单次验证最多等令牌秒数（整段必须远小于授权码寿命）
+TURNSTILE_START_WAIT = 30    # 先等 auto 模式自己出令牌，等足 30 秒再手动点
+TURNSTILE_CLICK_GAP = 20     # 点过之后多久没出令牌再点一次
+TURNSTILE_DEADLINE = 105     # 单次验证最多等令牌秒数（30s 自过 + 手动点几轮，控制在授权码寿命内）
 
 def wait_turnstile_token(sb):
     """等 Turnstile 令牌。auto 模式常自己出；短间隔轮询，别用 4s×15 把授权码拖过期。"""
